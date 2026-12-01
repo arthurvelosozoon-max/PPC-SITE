@@ -369,6 +369,9 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
     return null;
   }
 
+  // marcação na linha P/R: número ou "X" (dia marcado sem quantidade vale 1)
+  const marca = (v) => (typeof v === 'string' && /^x$/i.test(v.trim()) ? 1 : num(v));
+
   /* ---------- leitura de uma planilha (matriz de células) ---------- */
   const PROG = new Set(['PROG', 'P', 'PREV', 'PREVISTO']);
   const REAL = new Set(['REAL', 'R', 'REALIZADO']);
@@ -390,8 +393,15 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
   function mapColumns(row) {
     const m = {};
     row.forEach((v, c) => {
-      const k = norm(v);
+      const k = norm(v).replace(/\.$/, '');
       if (!k) return;
+      // INÍCIO / TÉRMINO: linha de base (LB), programado (Prog.) ou os dois empilhados nas linhas P e R
+      const dt = k.match(/^(INICIO|TERMINO)\b/);
+      if (dt) {
+        const lb = /\bLB\b|LINHA DE BASE/.test(k), pg = /\bPROG/.test(k), f = dt[1] === 'INICIO' ? 'Ini' : 'Fim';
+        if (lb && pg) m['lbpr' + f] = c; else if (lb) m['lb' + f] = c; else if (pg) m['pr' + f] = c;
+        return;
+      }
       if (k === 'LS') m.ls = c;
       else if (k.startsWith('ID')) m.id = c;
       else if (k === 'FRENTE') m.frente = c;
@@ -401,6 +411,7 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
       else if (k.includes('FISCAL')) m.fiscal = c;
       else if (k.startsWith('RESPONSAVEL')) m.resp = c;
       else if (k.startsWith('UNIDADE') || k === 'UN') m.un = c;
+      else if (k.startsWith('QTD') || k.startsWith('SALDO')) m.qtd = c;
       else if (k === 'STATUS') m.status = c;
       else if (k.startsWith('OBSERVACOES')) m.obs = c;
       else if (k === 'RAC' || k === 'RACS') m.rac = c;
@@ -419,11 +430,13 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
     if (m) { const y = m[3] ? (m[3].length === 2 ? 2000 + +m[3] : +m[3]) : yRef; return iso3(y, +m[2], +m[1]); }
     return null;
   }
-  function findDates(rows, hr, pr) {
+  function findDates(rows, hr, pr, mtime) {
     let best = null;
     let yRef = null;
-    for (let r = hr; r <= hr + 4 && r < rows.length && !yRef; r++) for (const v of rows[r] || []) if (isSerial(v)) { yRef = +serialToIso(v).slice(0, 4); break; }
-    if (!yRef) yRef = new Date().getUTCFullYear();
+    for (let r = hr; r <= hr + 4 && r < rows.length && !yRef; r++) for (let c = pr + 1; c < (rows[r] || []).length; c++) if (isSerial(rows[r][c])) { yRef = +serialToIso(rows[r][c]).slice(0, 4); break; }
+    const semAno = !yRef;
+    const ref = mtime ? new Date(mtime) : new Date();
+    if (!yRef) yRef = ref.getUTCFullYear();
     for (let r = hr; r <= hr + 4 && r < rows.length; r++) {
       const row = rows[r] || [];
       const map = {};
@@ -435,6 +448,12 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
       const cs = Object.keys(map).map(Number).sort((a, b) => a - b);
       for (let i = 1; i < cs.length; i++) if (map[cs[i]] < map[cs[i - 1]] && Date.parse(map[cs[i - 1]]) - Date.parse(map[cs[i]]) > 300 * MS) map[cs[i]] = (+map[cs[i]].slice(0, 4) + 1) + map[cs[i]].slice(4);
       const n = cs.length;
+      // sem nenhum ano na tabela: escolhe o que deixa a 1ª data mais perto do arquivo (virada dez → jan)
+      if (semAno && n) {
+        const dist = Date.parse(map[cs[0]]) - ref.getTime();
+        const adj = dist > 183 * MS ? -1 : dist < -183 * MS ? 1 : 0;
+        if (adj) for (const c of cs) map[c] = (+map[c].slice(0, 4) + adj) + map[c].slice(4);
+      }
       if (!best || n > best.n) best = { r, map, n };
     }
     return best && best.n >= 3 ? best : null;
@@ -453,13 +472,42 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
     return '';
   }
 
+  // célula de data (INÍCIO / TÉRMINO): número do Excel ou texto
+  function cellDate(v, yRef) {
+    if (typeof v === 'number') return v > 44000 && v < 52000 ? serialToIso(Math.floor(v)) : null;
+    const t = clean(v).split(' ')[0];
+    return t ? textDate(t, yRef) : null;
+  }
+  const periodo = (a, b) => (a || b ? { ini: a || b, fim: b || a } : null);
+
+  // número da semana da programação ("SEMANA 24", ou o número solto acima das datas) por data
+  function weekMarks(rows, hr, dates) {
+    const dcs = Object.keys(dates.map).map(Number).sort((a, b) => a - b);
+    const marks = new Map();
+    for (let r = Math.max(0, hr - 3); r < dates.r; r++) {
+      for (const c of dcs) {
+        const v = (rows[r] || [])[c];
+        const m = clean(v).match(/^(?:SEMANA\s*|S)?(\d{1,2})$/i);
+        if (m && +m[1] >= 1 && +m[1] <= 53 && !marks.has(c)) marks.set(c, +m[1]);
+      }
+    }
+    const cols = [...marks.keys()].sort((a, b) => a - b);
+    const out = {};
+    // um rótulo por bloco de 7 dias (rótulo centralizado ou no início da semana)
+    if (cols.length && dcs.length === 7 * cols.length) dcs.forEach((c, i) => { out[dates.map[c]] = marks.get(cols[Math.floor(i / 7)]); });
+    else dcs.forEach((c) => { const m = cols.filter((k) => k <= c).pop(); if (m != null && Date.parse(dates.map[c]) - Date.parse(dates.map[m]) < 7 * MS) out[dates.map[c]] = marks.get(m); });
+    return out;
+  }
+
   function parseSheet(rows, info) {
     const h = findHeader(rows);
     if (!h) return null;
     const cols = mapColumns(rows[h.r]);
     if (cols.desc == null) return null;
-    const dates = findDates(rows, h.r, h.pr);
+    const dates = findDates(rows, h.r, h.pr, info.mtime);
     if (!dates) return null;
+    const semanas = weekMarks(rows, h.r, dates);
+    const yRef = +Object.values(dates.map).sort()[0].slice(0, 4);
     const kind = cols.ls != null && norm(rows[h.r][cols.desc]) === 'ATIVIDADE' ? 'milplan' : 'sprint';
     const projeto = kind === 'sprint' ? cellAfter(rows, 'PROJETO') : '';
     const contratada = kind === 'milplan' ? cellAfter(rows, 'CONTRATADA:') : '';
@@ -479,15 +527,22 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
           const rw = rows[k];
           if (rw && REAL.has(compact(rw[h.pr]))) { rr = rw; break; }
         }
-        const P = {}, R = {};
+        // o dia programado vem somente das colunas de data (linha P); LB/Prog. não mudam o dia
+        const P = {}, R = {}, semD = {};
         for (const c of dcs) {
-          const p = num(row[c]);
-          if (p != null) P[dates.map[c]] = p;
-          if (rr) { const q = num(rr[c]); if (q != null) R[dates.map[c]] = q; }
+          const d = dates.map[c];
+          const p = marca(row[c]);
+          if (p != null) { P[d] = p; if (p > 0 && semanas[d]) semD[d] = semanas[d]; }
+          if (rr) { const q = marca(rr[c]); if (q != null) R[d] = q; }
         }
+        // célula mesclada entre P e R vale para a atividade; se o texto estiver só na linha R, também
+        const txt = (c) => (c == null ? '' : clean(row[c]) || (rr ? clean(rr[c]) : ''));
+        const dia = (c, rw) => (c == null || !rw ? null : cellDate(rw[c], yRef));
+        const lb = periodo(dia(cols.lbIni, row) || dia(cols.lbIni, rr) || dia(cols.lbprIni, row), dia(cols.lbFim, row) || dia(cols.lbFim, rr) || dia(cols.lbprFim, row));
+        const progD = periodo(dia(cols.prIni, row) || dia(cols.prIni, rr) || dia(cols.lbprIni, rr), dia(cols.prFim, row) || dia(cols.prFim, rr) || dia(cols.lbprFim, rr));
         const idv = clean(row[idCol]);
         const ls = cols.ls != null ? clean(row[cols.ls]) : '';
-        let un = clean(row[cols.un]) || '';
+        const un = txt(cols.un);
         const act = {
           secao, ls, sup,
           idRaw: idv,
@@ -496,11 +551,12 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
           local: cols.local != null ? clean(row[cols.local]) : (kind === 'milplan' ? ls : ''),
           serv: cols.serv != null ? clean(row[cols.serv]) : '',
           desc,
-          fiscal: cols.fiscal != null ? clean(row[cols.fiscal]) : '',
-          resp: cols.resp != null ? clean(row[cols.resp]) : '',
-          enc: cols.resp != null ? clean(row[cols.resp]) : '',
+          fiscal: txt(cols.fiscal),
+          resp: txt(cols.resp),
+          enc: txt(cols.resp),
           meta: {}, cons: {},
-          rac: cols.rac != null ? clean(row[cols.rac]) : '',
+          lb, progD, semD, qtd: cols.qtd != null ? num(row[cols.qtd]) : null,
+          rac: txt(cols.rac),
           un: un || '%',
           status: cols.status != null ? clean(row[cols.status]) : '',
           obs: cols.obs != null ? clean(row[cols.obs]) : '',
@@ -703,6 +759,10 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
           for (const f of ['fiscal', 'resp', 'enc', 'local', 'serv', 'frente', 'rac', 'sup', 'secao', 'grupo', 'un']) if (a[f]) cur[f] = a[f];
           if (a.status) cur.status = a.status;
           if (a.obs) cur.obs = a.obs;
+          if (a.lb) cur.lb = a.lb;
+          if (a.progD) cur.progD = a.progD;
+          if (a.qtd != null) cur.qtd = a.qtd;
+          cur.semD = Object.assign({}, cur.semD, a.semD);
           if (!cur.fontes.includes(b.file + ' › ' + b.sheet)) cur.fontes.push(b.file + ' › ' + b.sheet);
         }
       }
@@ -937,7 +997,7 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
   const REAL = new Set(['REAL', 'R', 'REALIZADO']);
   const LABELS = new Set([...PROG, ...REAL, 'ADER', 'ADERENCIA']);
   const WD = /^(seg|ter|qua|qui|sex|s[aá]b|dom)\.?$/i;
-  const NAMES = /^(ID|LS|FRENTE|LOCAL|SERVICO|DESCRICAO|ATIVIDADE|FIACAIS|FISCAIS|FISCAL|UN|STATUS|RAC|RACS)$|^(RESPONSAVEL|UNIDADE|OBSERVACOES|FISCAI)/;
+  const NAMES = /^(ID|LS|FRENTE|LOCAL|SERVICO|DESCRICAO|ATIVIDADE|FIACAIS|FISCAIS|FISCAL|UN\.?|STATUS|RAC|RACS)$|^(RESPONSAVEL|UNIDADE|OBSERVACOES|FISCAI|FISCAL |QTD|SALDO|INICIO|TERMINO)/;
 
   function parseDM(s) {
     const m = String(s).trim().match(/^(\d{1,2})\s*\/\s*(\d{1,2}|[a-zA-ZçÇ]{3,4})\.?(?:\s*\/\s*(\d{2,4}))?$/);
@@ -998,19 +1058,29 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
     const anchors = [];
     const addA = (a) => { const n = anchors.find((x) => Math.abs(x.xc - a.xc) < thr); if (n) { if (a.name && !n.name) { n.name = a.name; n.text = a.text; } if (a.iso && !n.iso) n.iso = a.iso; if (a.pr) n.pr = true; } else anchors.push(a); };
     const hdr = items.filter((i) => i.y < headerBottom && i.y > dateY - 4 * hp && i.y < dataStart + 4 * hp);
+    // cabeçalho em mais de uma linha ("INÍCIO" / "LB / Prog."): junta o complemento ao nome da coluna
+    const full2 = (i) => {
+      if (!/^(INICIO|TERMINO)/.test(norm(i.s))) return i.s;
+      return [i].concat(hdr.filter((o) => o !== i && /\b(LB|PROG)/.test(norm(o.s)) && !/^(INICIO|TERMINO)/.test(norm(o.s)) && Math.abs(o.xc - i.xc) < thr * 2)).map((o) => o.s).join(' ');
+    };
     // datas (ano vem do contexto)
     const dates = dRow.items.sort((a, b) => a.xc - b.xc).map((i) => ({ i, dm: parseDM(i.s) }));
     let year = null; const years = {};
-    items.forEach((i) => { const m = i.s.match(/\b\d{1,2}\/\d{1,2}\/(20\d\d)\b/); if (m) years[m[1]] = (years[m[1]] || 0) + 1; });
-    const explicit = Object.keys(years).sort((a, b) => years[b] - years[a])[0];
+    items.forEach((i) => { const m = i.s.match(/\b(\d{1,2})\/(\d{1,2})\/(20\d\d)\b/); if (m) years[i.s] = Date.UTC(+m[3], +m[2] - 1, +m[1]); });
+    // referência para o ano: período do topo; sem ele, as datas completas da página; depois a data/nome do arquivo
+    const per = items.map((i) => i.s.match(/(\d{1,2})\/(\d{1,2})\/(20\d\d)\s*(?:à|a|até|-)\s*\d{1,2}\/\d{1,2}/i)).find(Boolean);
+    const full = median(Object.values(years));
+    const refT = per ? Date.UTC(+per[3], +per[2] - 1, +per[1]) : full || (ctx.nameYear && ctx.nameYear !== ctx.mtimeYear ? Date.UTC(ctx.nameYear, 6, 1) : ctx.mtime || Date.now());
     const wk = ((items.find((i) => /PROGRAMADAS\s*-\s*SEMANA\s+\d+/i.test(i.s)) || items.find((i) => /^SEMANA\s+\d+$/i.test(i.s)) || {}).s || '').replace(/\D+/g, '') || null;
     const cand = [ctx.nameYear, ctx.mtimeYear, ctx.nowYear].filter(Boolean);
     const fd = dates[0].dm;
     if (dates[0].dm.y) year = dates[0].dm.y;
-    else if (explicit) year = +explicit;
     else {
+      const ry = new Date(refT).getUTCFullYear();
+      const near = [ry - 1, ry, ry + 1].sort((a, b) => Math.abs(Date.UTC(a, fd.mo - 1, fd.d) - refT) - Math.abs(Date.UTC(b, fd.mo - 1, fd.d) - refT));
       const tries = [...new Set(cand.concat(cand.map((y) => y - 1), cand.map((y) => y + 1)))];
-      year = tries.find((y) => wk && isoWeek(y, fd.mo, fd.d) === +wk) || cand[0] || new Date().getFullYear();
+      const byWeek = !per && !full && wk ? tries.find((y) => isoWeek(y, fd.mo, fd.d) === +wk) : null;
+      year = byWeek || near[0];
     }
     let prevMo = null, yy = year;
     for (const o of dates) {
@@ -1022,8 +1092,8 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
     }
     addA({ xc: prX, pr: true, name: 'P/R', text: 'P/R' });
     for (const i of hdr) {
-      const k = norm(i.s);
-      if (NAMES.test(k) && i.y <= headerBottom) { addA({ xc: i.xc, name: k, text: /^FIACAIS$|^FISCAI/.test(k) ? 'FISCAL' : i.s }); }
+      const k = norm(full2(i));
+      if (NAMES.test(k) && i.y <= headerBottom) { addA({ xc: i.xc, name: k, text: /^FIACAIS$|^FISCAI/.test(k) ? 'FISCAL' : full2(i) }); }
       else if (i.y >= dateY - 1 && i.y <= (wdY || dateY) + 0.3 * hp && i.xc !== prX && !parseDM(i.s) && !WD.test(i.s)) addA({ xc: i.xc });
     }
     anchors.sort((a, b) => a.xc - b.xc);
@@ -1111,6 +1181,12 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
     events.sort((a, b) => a.y - b.y);
 
     const rows = [];
+    // rótulos de semana acima das datas, na ordem em que aparecem
+    const wrow = blank();
+    const wlab = items.filter((i) => i.y < dateY - 1 && i.y > dateY - 6 * hp && i.xc > prX && /^(SEMANA\s*)?\d{1,2}$/i.test(i.s)).sort((a, b) => a.xc - b.xc);
+    const dcols = [...dateIdx].sort((a, b) => a - b);
+    if (wlab.length && dcols.length === 7 * wlab.length) wlab.forEach((i, n) => { wrow[dcols[7 * n]] = i.s; });
+    rows.push(wrow);
     const hrow = blank(); anchors.forEach((a, k) => { if (a.name) hrow[k] = a.text || a.name; }); hrow[prIdx] = 'P/R';
     rows.push(hrow);
     const drow = blank(); anchors.forEach((a, k) => { if (a.iso) drow[k] = a.iso; });
@@ -1159,7 +1235,7 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
     info = info || {};
     const doc = await lib.getDocument({ data: new Uint8Array(data), disableFontFace: true, isEvalSupported: false }).promise;
     const nameY = ((String(info.name || '').match(/(20\d\d)/) || [])[1]) | 0;
-    const ctx = { nameYear: nameY || null, mtimeYear: info.mtime ? new Date(info.mtime).getFullYear() : null, nowYear: new Date().getFullYear() };
+    const ctx = { nameYear: nameY || null, mtime: info.mtime || null, mtimeYear: info.mtime ? new Date(info.mtime).getFullYear() : null, nowYear: new Date().getFullYear() };
     const out = []; let totalText = 0;
     for (let p = 1; p <= doc.numPages; p++) {
       const page = await doc.getPage(p);
@@ -1378,7 +1454,7 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
         if (isPdf) {
           if (!window.pdfjsLib || !window.PDFGrid) throw new Error('o leitor de PDF não carregou — confira a internet e recarregue a página');
           const r = await window.PDFGrid.parse(window.pdfjsLib, buf, { name: f.name, mtime: f.lastModified });
-          if (!r.hasText) throw new Error('este PDF é imagem (sem texto selecionável). Exporte o PDF direto do Excel ou envie o .xlsx');
+          if (!r.hasText) throw new Error('este PDF é uma imagem (escaneado, foto ou escrito à mão) e o site ainda não consegue ler. Envie o Excel (.xlsx) ou o PDF exportado direto do Excel');
           if (!r.sheets.length) throw new Error('não encontrei a tabela de programação (colunas P/R, datas e atividades). Envie o PDF gerado a partir do modelo de programação');
           r.sheets.forEach((sh) => addSheet(sh.name, sh.rows, sh));
         } else {
@@ -1847,6 +1923,15 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
   }
 
   /* ---------- Atividades ---------- */
+  // semana da programação e período LB da atividade, com aviso quando um dia marcado na semana cai fora do LB
+  function lbInfo(a) {
+    const days = E.weekDays(S.ws);
+    const sem = [...new Set(days.map((d) => a.semD && a.semD[d]).filter(Boolean))];
+    const parts = sem.length ? ['Sem. ' + sem.join(' e ')] : [];
+    if (a.lb) parts.push('LB ' + E.fmtBR(a.lb.ini) + ' a ' + E.fmtBR(a.lb.fim));
+    const fora = a.lb && days.some((d) => a.P[d] > 0 && (d < a.lb.ini || d > a.lb.fim));
+    return (parts.length ? `<small>${esc(parts.join(' · '))}</small>` : '') + (fora ? '<span class="chip chip-warn">dia marcado fora do LB</span>' : '');
+  }
   function actRows() {
     const f = S.f; const q = E.norm(f.q); const di = f.di === '' || f.di == null ? -1 : +f.di;
     let rows = di >= 0 ? dayRows(E.weekDays(S.ws)[di], S.ws, true) : rowsOf(S.ws);
@@ -1866,7 +1951,7 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
     const ropt = (v) => `<option value="">—</option>` + respsList().map((c) => `<option ${c === v ? 'selected' : ''}>${esc(c)}</option>`).join('');
     const body = rows.map((r) => {
       const a = r.a; const nao = r.programada && !r.concl;
-      return `<tr class="${r.considerar ? '' : 'out'}"><td>${empTag(r.empresa, 16)}</td><td class="id">${esc(a.id)}</td><td class="desc"><b>${esc(a.desc)}</b><small>${esc([a.local, a.serv].filter(Boolean).join(' · '))}</small></td>
+      return `<tr class="${r.considerar ? '' : 'out'}"><td>${empTag(r.empresa, 16)}</td><td class="id">${esc(a.id)}</td><td class="desc"><b>${esc(a.desc)}</b><small>${esc([a.local, a.serv].filter(Boolean).join(' · '))}</small>${lbInfo(a)}</td>
         <td>${esc(a.fiscal || '—')}</td><td>${esc(a.enc || '—')}</td><td>${esc(a.sup || '—')}</td><td>${esc(a.un)}</td>
         <td class="r">${fnum(r.pTot)}</td><td class="r">${fnum(r.pAp)}</td><td class="r">${fnum(r.rAp)}</td><td>${r.ader == null ? '—' : bar(r.ader) + '<span class="bn">' + pct(r.ader) + '</span>'}</td>
         <td>${chip(r.status)}${r.antecipada ? '<span class="chip chip-info">antecipada</span>' : ''}${r.motivo ? `<small class="mot">${esc(r.motivo)}</small>` : ''}</td>
